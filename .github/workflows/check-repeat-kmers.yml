@@ -1,0 +1,109 @@
+name: Check sequence repetition with Kmers and sequence views
+on:
+  push:
+    branches: ['verify/repeat-kmers-cbe848f']
+permissions:
+  contents: read
+jobs:
+  downstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      JULIA_PKG_PRECOMPILE_AUTO: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cbe848f3cc2714fb063709562d29b6d666ac9da5
+          path: bio
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: BioJulia/Kmers.jl
+          ref: 5ae774c8341eb32e760a31661cadd86e4e7f10ec
+          path: km
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: '1'
+          arch: x64
+      - name: Verify both source trees and resolve the downstream project
+        run: |
+          test "$(git -C bio rev-parse HEAD)" = cbe848f3cc2714fb063709562d29b6d666ac9da5
+          test "$(git -C bio rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          test "$(git -C km rev-parse HEAD)" = 5ae774c8341eb32e760a31661cadd86e4e7f10ec
+          git -C bio diff --check HEAD^ HEAD
+          git -C bio show HEAD^:src/biosequence/biosequence.jl | sed -n '/^function Base.repeat(chunk::BioSequence/,/^end$/p' | sed 's/function Base.repeat(/function original(/' > parent.jl
+          grep -F 'return join(typeof(chunk),' parent.jl
+          julia --project=km --startup-file=no - <<'JL'
+          using Pkg
+          Pkg.develop(PackageSpec(path=abspath("bio")))
+          Pkg.update()
+          Pkg.status()
+          JL
+      - name: Compare both public entry points with the original method
+        run: |
+          julia --project=km --startup-file=no - <<'JL'
+          using BioSequences, Kmers
+          @assert realpath(pkgdir(BioSequences)) == realpath("bio")
+          @assert realpath(pkgdir(Kmers)) == realpath("km")
+          println("ENV ", VERSION, " BioSequences ", pkgversion(BioSequences), " Kmers ", pkgversion(Kmers))
+          include("parent.jl")
+          function outcome(f, x, n)
+              try
+                  v = f(x, n)
+                  return (:value, typeof(v), String(v))
+              catch err
+                  err isa Union{MethodError,ArgumentError,DimensionMismatch,InexactError} || rethrow()
+                  return (:exception, typeof(err))
+              end
+          end
+          function compare(x)
+              prev = String(x)
+              nvalues = 0
+              nexceptions = 0
+              for n in (false, true, 0, 1, 2, Int8(3), Int128(5), UInt128(4), big(2), -1, big(-2))
+                  expected = outcome(original, x, n)
+                  for f in (repeat, ^)
+                      actual = outcome(f, x, n)
+                      @assert actual == expected (typeof(x), n, actual, expected)
+                      if first(actual) == :value
+                          @assert last(actual) == repeat(prev, Int(n))
+                          nvalues += 1
+                      else
+                          nexceptions += 1
+                      end
+                  end
+                  @assert String(x) == prev
+              end
+              println("CHECK ", typeof(x), " values ", nvalues, " unchanged exceptions ", nexceptions)
+              return nvalues + nexceptions
+          end
+          function checks()
+              total = 0
+              for seq in (LongDNA{2}("ACGTA"), LongDNA{4}("ACNGT"), LongRNA{4}("ACNGU"), LongAA("MAPKP"))
+                  total += compare(seq)
+                  total += compare(view(seq, 2:4))
+              end
+              for seq in (DNAKmer{3}("ACG"), RNAKmer{3}("ACU"), AAKmer{3}("MAP"))
+                  total += compare(seq)
+              end
+              @assert total == 242
+              println("MATCH ", total, " comparisons including unchanged exceptions")
+          end
+          checks()
+          JL
+      - name: Run the Kmers test suite against this checkout
+        if: success() || failure()
+        run: |
+          julia --project=km --startup-file=no - <<'JL'
+          using Pkg, BioSequences, Kmers
+          @assert realpath(pkgdir(BioSequences)) == realpath("bio")
+          @assert realpath(pkgdir(Kmers)) == realpath("km")
+          Pkg.test()
+          println("MATCH Kmers suite on the candidate")
+          JL
+          git -C bio diff --exit-code HEAD -- src test
+          git -C km diff --exit-code HEAD -- src test
