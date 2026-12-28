@@ -1,0 +1,123 @@
+name: Verify repeated sequence serialization in TwoBit and compare with the parent
+on:
+  push:
+    branches: ['verify/repeat-twobit-cbe848f']
+permissions:
+  contents: read
+jobs:
+  downstream:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      JULIA_PKG_PRECOMPILE_AUTO: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cbe848f3cc2714fb063709562d29b6d666ac9da5
+          path: bio
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: BioJulia/TwoBit.jl
+          ref: acbaf1c74050f62b86278355683a657f1a6ea673
+          path: tb
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: '1'
+          arch: x64
+      - name: Verify both source trees and resolve the downstream project
+        id: resolve
+        run: |
+          test "$(git -C bio rev-parse HEAD)" = cbe848f3cc2714fb063709562d29b6d666ac9da5
+          test "$(git -C bio rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          test "$(git -C tb rev-parse HEAD)" = acbaf1c74050f62b86278355683a657f1a6ea673
+          git -C bio diff --check HEAD^ HEAD
+          git -C bio show HEAD^:src/biosequence/biosequence.jl | sed -n '/^function Base.repeat(chunk::BioSequence/,/^end$/p' | sed 's/function Base.repeat(/function original(/' > parent.jl
+          grep -F 'return join(typeof(chunk),' parent.jl
+          julia --project=tb --startup-file=no - <<'JL'
+          using Pkg
+          Pkg.develop(PackageSpec(path=abspath("bio")))
+          Pkg.update()
+          Pkg.status()
+          JL
+      - name: Compare direct repetition and writing both records through TwoBit
+        id: records
+        run: |
+          julia --project=tb --startup-file=no - <<'JL'
+          using BioSequences, TwoBit, Statistics
+          @assert realpath(pkgdir(BioSequences)) == realpath("bio")
+          @assert realpath(pkgdir(TwoBit)) == realpath("tb")
+          println("ENV ", VERSION, " BioSequences ", pkgversion(BioSequences), " TwoBit ", pkgversion(TwoBit), " ", Sys.cpu_info()[1].model, " threads ", Threads.nthreads())
+          include("parent.jl")
+          via_power(x,n) = x^n
+          function makebytes(f::F,n) where F
+              buf = IOBuffer()
+              writer = TwoBit.Writer(buf, ["chr1", "chr2"])
+              chr1 = dna"ACGTNN"
+              chr2 = f(dna"N", n) * f(dna"ACGT", n) * f(dna"N", n)
+              write(writer, TwoBit.Record("chr1", chr1))
+              write(writer, TwoBit.Record("chr2", chr2))
+              return take!(buf)
+          end
+          function verify(n)
+              before = makebytes(original,n)
+              after = makebytes(via_power,n)
+              @assert before == after == makebytes(repeat,n)
+              ref = repeat("N",n) * repeat("ACGT",n) * repeat("N",n)
+              for bytes in (before,after)
+                  reader = TwoBit.Reader(IOBuffer(bytes))
+                  @assert length(reader) == 2 && TwoBit.seqnames(reader) == ["chr1","chr2"]
+                  @assert String(TwoBit.sequence(reader["chr2"])) == ref
+                  @assert TwoBit.sequence(reader["chr1"]) == dna"ACGTNN"
+              end
+              println("MATCH n=",n," serialized bytes=",length(before)," repeated sequence length=",length(ref))
+          end
+          for n in (1,2,3,4,7,8,9,15,16,17,31,32,33,63,64,65,99,100,101,10000)
+              verify(n)
+          end
+          function batch(f::F,n,reps) where F
+              total = 0
+              for i in 1:reps
+                  total += length(makebytes(f,n))
+              end
+              return total
+          end
+          function measure(n,reps)
+              times=(Float64[],Float64[])
+              ref=batch(original,n,reps)
+              @assert batch(via_power,n,reps)==ref
+              for j in 1:14
+                  for k in (isodd(j) ? (1,2) : (2,1))
+                      f = k==1 ? original : via_power
+                      t = @elapsed v=batch(f,n,reps)
+                      @assert v==ref
+                      if j>2
+                          push!(times[k],t*1e6/reps)
+                      end
+                  end
+              end
+              m=median.(times)
+              alloc1 = @allocated batch(original,n,100)
+              alloc2 = @allocated batch(via_power,n,100)
+              println("RESULT n=",n," per batch=",reps," us=",m," allocated bytes/call=",(alloc1/100,alloc2/100)," faster=",sum(times[1].>times[2]),"/12")
+              println("SAMPLES ",times)
+          end
+          measure(100,2000)
+          measure(10000,25)
+          JL
+      - name: Run TwoBit tests with the candidate package
+        if: success() || (failure() && steps.resolve.outcome == 'success')
+        run: |
+          julia --project=tb --startup-file=no - <<'JL'
+          using Pkg, BioSequences, TwoBit
+          @assert realpath(pkgdir(BioSequences)) == realpath("bio")
+          @assert realpath(pkgdir(TwoBit)) == realpath("tb")
+          Pkg.test()
+          println("MATCH TwoBit full test suite")
+          JL
+          git -C bio diff --exit-code HEAD -- src test
+          git -C tb diff --exit-code HEAD -- src test
