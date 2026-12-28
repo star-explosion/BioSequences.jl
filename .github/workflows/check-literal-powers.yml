@@ -1,0 +1,120 @@
+name: Compare both documented sequence repetition expressions with literal exponents
+on:
+  push:
+    branches: ['verify/repeat-literal-cbe848f']
+permissions:
+  contents: read
+jobs:
+  literal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        julia: ['1.10.14', '1.13.5']
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cbe848f3cc2714fb063709562d29b6d666ac9da5
+          fetch-depth: 2
+          path: candidate
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: '${{ matrix.julia }}'
+      - name: Verify the exact revisions and use one dependency manifest
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = cbe848f3cc2714fb063709562d29b6d666ac9da5
+          test "$(git -C candidate rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          git -C candidate diff --check HEAD^ HEAD
+          git -C candidate worktree add --detach ../original HEAD^
+          cmp original/Project.toml candidate/Project.toml
+          grep -F 'julia> repeat(LongDNA{4}("TA"), 10)' original/docs/src/construction.md
+          grep -F 'julia> LongDNA{4}("TA") ^ 10' original/docs/src/construction.md
+          julia --startup-file=no --project=original -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
+          cp original/Manifest.toml candidate/Manifest.toml
+      - name: Test literal powers, repeat and output independence in each checkout
+        run: |
+          cat > literal.jl <<'JL'
+          using BioSequences, Test
+          dir=ARGS[1]
+          @assert realpath(pathof(BioSequences))==realpath(joinpath(dir,"src","BioSequences.jl"))
+          println("ENV ",dir," ",VERSION," ",pathof(BioSequences))
+          power0(s)=s^0
+          power1(s)=s^1
+          power2(s)=s^2
+          power3(s)=s^3
+          power10(s)=s^10
+          power100(s)=s^100
+          power4096(s)=s^4096
+          repeat10(s)=repeat(s,10)
+          docrepeat()=repeat(LongDNA{4}("TA"), 10)
+          docpower()=LongDNA{4}("TA") ^ 10
+          function control(T,text,f,n)
+              s=T(text)
+              out=f(s)
+              expected=repeat(text,n)
+              @test typeof(out)==T
+              @test String(out)==expected
+              if !isempty(expected)
+                  changed=T(text)[2]
+                  out[1]=changed
+                  @test String(s)==text
+                  @test String(out)==string(text[2],expected[2:end])
+                  s=T(text)
+                  again=f(s)
+                  s[1]=changed
+                  @test String(again)==expected
+              end
+          end
+          @testset "literal powers and both documented forms" begin
+              @test String(docrepeat())==String(docpower())==repeat("TA",10)
+              forms=((power0,0),(power1,1),(power2,2),(power3,3),(power10,10),(power100,100),(power4096,4096),(repeat10,10))
+              for (T,letters) in ((LongDNA{2},"ACGT"),(LongDNA{4},"ACTG-NRY"),(LongRNA{2},"ACGU"),(LongRNA{4},"ACGU-NRY"),(LongAA,"MAPK-X"))
+                  for k in (0,2,3,7,8,9,15,16,17,31,32,33)
+                      text=first(repeat(letters,cld(k,length(letters))),k)
+                      for (f,n) in forms
+                          control(T,text,f,n)
+                      end
+                  end
+              end
+          end
+          function batch!(sink,fn::F,inputs,n) where F
+              for i in 1:n
+                  sink[]=fn(inputs...)
+              end
+              return nothing
+          end
+          function measure(io,fn::F,inputs,n) where F
+              sink=Ref(fn(inputs...))
+              batch!(sink,fn,inputs,500)
+              bytes=@allocated batch!(sink,fn,inputs,1000)
+              @assert String(sink[])==repeat("TA",n)
+              println(io,string(fn),'\t',n,'\t',bytes/1000)
+          end
+          open(dir*".tsv","w") do io
+              for (f,n) in ((power0,0),(power1,1),(power2,2),(power3,3),(power10,10),(power100,100),(power4096,4096),(repeat10,10))
+                  measure(io,f,(LongDNA{4}("TA"),),n)
+              end
+              measure(io,docpower,(),10)
+              measure(io,docrepeat,(),10)
+          end
+          JL
+          for dir in original candidate; do
+            julia --startup-file=no --project="$dir" literal.jl "$dir"
+            git -C "$dir" diff --exit-code HEAD -- src test
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          def rows(path):
+              return {(fn,n):float(b) for fn,n,b in (s.split('\t') for s in Path(path).read_text().splitlines())}
+          a=rows('original.tsv')
+          b=rows('candidate.tsv')
+          assert a.keys()==b.keys() and len(a)==10
+          for k in a:
+              print('ALLOC',*k,'bytes per call',a[k],b[k])
+          PY
