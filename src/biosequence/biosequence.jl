@@ -183,7 +183,12 @@ Base.join(::Type{T}, it) where {T <: BioSequence} = join(T, collect(it)::Abstrac
 
 function Base.repeat(chunk::BioSequence, n::Integer)
     n >= 0 || throw(ArgumentError("repetition count must be non-negative"))
-    return join(typeof(chunk), (chunk for _ in 1:n))
+    # The output length is known without collecting the repeated chunks.
+    count = Int(n)
+    len = Base.checked_mul(length(chunk), count)
+    seq = typeof(chunk)(undef, len)
+    iszero(len) && return seq
+    return _join!(seq, Iterators.repeated(chunk, count), len)
 end
 
 Base.:^(x::BioSequence, n::Integer) = repeat(x, n)
