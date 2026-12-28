@@ -1,0 +1,97 @@
+name: Check repeat on Windows and inspect local Julia coverage
+on:
+  push:
+    branches: ['verify/windows-repeat-cbe848f']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 24
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      JULIA_NUM_PRECOMPILE_TASKS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cbe848f3cc2714fb063709562d29b6d666ac9da5
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check exact sources
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = cbe848f3cc2714fb063709562d29b6d666ac9da5
+          test "$(git rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: '1.10'
+      - name: Check output independence and integer boundaries
+        shell: julia --project=. --startup-file=no --color=no {0}
+        run: |
+          using Pkg
+          Pkg.instantiate()
+          using BioSequences, Test
+          @assert realpath(pathof(BioSequences)) == realpath("src/BioSequences.jl")
+          println("ENV ", Sys.ARCH, " ", Sys.KERNEL, " ", VERSION)
+          function check(T, letters)
+              ntested = 0
+              for k in (1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 511, 512, 513)
+                  s = first(repeat(letters, cld(k,length(letters))),k)
+                  src = T(s)
+                  other = T(letters[2:2])[1]
+                  for count in (1, 2, 3, UInt8(4), Int16(5), UInt128(6), big(7))
+                      for f in (repeat, ^)
+                          out = f(src, count)
+                          @test out isa T
+                          @test String(out) == repeat(s, Int(count))
+                          out[1] = other
+                          @test String(src) == s
+                          @test String(out) == string(letters[2], repeat(s, Int(count))[2:end])
+                          out = f(src, count)
+                          src[1] = other
+                          @test String(out) == repeat(s,Int(count))
+                          src = T(s)
+                          ntested += 1
+                      end
+                  end
+              end
+              for f in (repeat, ^)
+                  @test isempty(f(T(letters),0))
+                  @test isempty(f(T(""),typemax(Int)))
+                  @test_throws ArgumentError f(T(letters),big(-1))
+                  @test_throws OverflowError f(T(letters),typemax(Int))
+              end
+              println("MUTATION ", T, " ", ntested, " OK")
+          end
+          @testset "Repeat and power on Windows" begin
+              for (T,letters) in ((LongDNA{2},"ACGT"),(LongDNA{4},"ACGTRYN-"),(LongRNA{2},"ACGU"),(LongRNA{4},"ACGURYN-"),(LongAA,"MAPK-X"))
+                  check(T,letters)
+              end
+          end
+      - name: Run package tests with coverage, no upload
+        shell: julia --project=. --startup-file=no --color=no {0}
+        run: |
+          using Pkg
+          Pkg.test(coverage=true)
+      - name: Show execution counts for the modified method
+        shell: julia --project=. --startup-file=no --color=no {0}
+        run: |
+          path = joinpath("src","biosequence")
+          cov = filter(f -> startswith(f,"biosequence.jl.") && endswith(f,".cov"), readdir(path))
+          println("COVERAGE FILES ", cov)
+          for f in cov
+              lines = readlines(joinpath(path,f))
+              for (i,l) in enumerate(lines)
+                  if occursin("function Base.repeat(chunk::BioSequence", l)
+                      for k in i:min(i+11,length(lines))
+                          println("COV ", k, " ", lines[k])
+                      end
+                  end
+              end
+          end
+      - name: Check tracked source and test files
+        shell: bash
+        run: git diff --exit-code HEAD -- src test CHANGELOG.md
