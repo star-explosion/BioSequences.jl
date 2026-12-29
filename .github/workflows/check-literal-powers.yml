@@ -1,11 +1,11 @@
-name: Compare both documented sequence repetition expressions with literal exponents
+name: Check repeat on a custom BioSequence and a documented amino acid alphabet
 on:
   push:
-    branches: ['verify/repeat-literal-cbe848f']
+    branches: ['verify/repeat-custom-cbe848f']
 permissions:
   contents: read
 jobs:
-  literal:
+  custom:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
@@ -37,84 +37,76 @@ jobs:
           grep -F 'julia> LongDNA{4}("TA") ^ 10' original/docs/src/construction.md
           julia --startup-file=no --project=original -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
           cp original/Manifest.toml candidate/Manifest.toml
-      - name: Test literal powers, repeat and output independence in each checkout
+      - name: Compare repeat on two custom types
         run: |
-          cat > literal.jl <<'JL'
-          using BioSequences, Test
-          dir=ARGS[1]
-          @assert realpath(pathof(BioSequences))==realpath(joinpath(dir,"src","BioSequences.jl"))
-          println("ENV ",dir," ",VERSION," ",pathof(BioSequences))
-          power0(s)=s^0
-          power1(s)=s^1
-          power2(s)=s^2
-          power3(s)=s^3
-          power10(s)=s^10
-          power100(s)=s^100
-          power4096(s)=s^4096
-          repeat10(s)=repeat(s,10)
-          docrepeat()=repeat(LongDNA{4}("TA"), 10)
-          docpower()=LongDNA{4}("TA") ^ 10
-          function control(T,text,f,n)
-              s=T(text)
-              out=f(s)
-              expected=repeat(text,n)
-              @test typeof(out)==T
-              @test String(out)==expected
-              if !isempty(expected)
-                  changed=T(text)[2]
-                  out[1]=changed
-                  @test String(s)==text
-                  @test String(out)==string(text[2],expected[2:end])
-                  s=T(text)
-                  again=f(s)
-                  s[1]=changed
-                  @test String(again)==expected
-              end
+          set -euo pipefail
+          cmp original/docs/src/interfaces.md candidate/docs/src/interfaces.md
+          cmp original/test/biosequences/biosequence.jl candidate/test/biosequences/biosequence.jl
+          cat > custom.jl <<'JL'
+          using Test, BioSequences
+          using BioSequences: EncodeError, symbols, alphabet
+          dir = abspath(ARGS[1])
+          @assert realpath(pathof(BioSequences)) == realpath(joinpath(dir,"src","BioSequences.jl"))
+          println("ENV ", VERSION, " ", ARGS[1], " ", pathof(BioSequences))
+          include(joinpath(dir,"test","biosequences","biosequence.jl"))
+          struct ReducedAAAlphabet <: Alphabet end
+          Base.eltype(::Type{ReducedAAAlphabet}) = AminoAcid
+          BioSequences.BitsPerSymbol(::ReducedAAAlphabet) = BioSequences.BitsPerSymbol{4}()
+          function BioSequences.symbols(::ReducedAAAlphabet)
+              (AA_L, AA_C, AA_A, AA_G, AA_S, AA_T, AA_P, AA_F,
+               AA_W, AA_E, AA_D, AA_N, AA_Q, AA_K, AA_H, AA_M)
           end
-          @testset "literal powers and both documented forms" begin
-              @test String(docrepeat())==String(docpower())==repeat("TA",10)
-              forms=((power0,0),(power1,1),(power2,2),(power3,3),(power10,10),(power100,100),(power4096,4096),(repeat10,10))
-              for (T,letters) in ((LongDNA{2},"ACGT"),(LongDNA{4},"ACTG-NRY"),(LongRNA{2},"ACGU"),(LongRNA{4},"ACGU-NRY"),(LongAA,"MAPK-X"))
-                  for k in (0,2,3,7,8,9,15,16,17,31,32,33)
-                      text=first(repeat(letters,cld(k,length(letters))),k)
-                      for (f,n) in forms
-                          control(T,text,f,n)
+          const (ENC_LUT, DEC_LUT) = let
+              enc_lut = fill(0xff, length(alphabet(AminoAcid)))
+              dec_lut = fill(AA_A, length(symbols(ReducedAAAlphabet())))
+              for (i, aa) in enumerate(symbols(ReducedAAAlphabet()))
+                  enc_lut[reinterpret(UInt8, aa) + 0x01] = i - 1
+                  dec_lut[i] = aa
+              end
+              (Tuple(enc_lut), Tuple(dec_lut))
+          end
+          function BioSequences.encode(::ReducedAAAlphabet, aa::AminoAcid)
+              i = reinterpret(UInt8, aa) + 0x01
+              (i ≥ length(ENC_LUT) || @inbounds ENC_LUT[i] === 0xff) && throw(DomainError(aa))
+              (@inbounds ENC_LUT[i]) % UInt
+          end
+          function BioSequences.decode(::ReducedAAAlphabet, x::UInt)
+              x ≥ length(DEC_LUT) && throw(DomainError(aa))
+              @inbounds DEC_LUT[x + UInt(1)]
+          end
+          BioSequences.has_interface(Alphabet, ReducedAAAlphabet())
+          @test BioSequences.has_interface(Alphabet, ReducedAAAlphabet())
+          function verify(T, letters)
+              cases = modified = 0
+              @testset "Custom $T" begin
+                  for f in (repeat, ^)
+                      @test_throws ArgumentError f(T(letters),-1)
+                      for len in (0,1,2,3,7,8,15,16,17,31,32,33,63,64,65,129), n in (0,1,2,3,UInt8(4),Int32(7),big(9))
+                          original = [letters[mod1(i,length(letters))] for i in 1:len]
+                          x = T(original)
+                          expected = repeat(original,Int(n))
+                          out = f(x,n)
+                          @test typeof(out) === T
+                          @test collect(out) == expected
+                          @test collect(x) == original
+                          cases += 1
+                          if !isempty(expected)
+                              out[1] = letters[2]
+                              expected[1] = letters[2]
+                              @test collect(x) == original
+                              @test collect(out) == expected
+                              x[1] = letters[3]
+                              @test collect(out) == expected
+                              modified += 1
+                          end
                       end
                   end
               end
+              println("MATCH ", ARGS[1], " ", T, " cases=", cases, " both-directions=", modified)
           end
-          function batch!(sink,fn::F,inputs,n) where F
-              for i in 1:n
-                  sink[]=fn(inputs...)
-              end
-              return nothing
-          end
-          function measure(io,fn::F,inputs,n) where F
-              sink=Ref(fn(inputs...))
-              batch!(sink,fn,inputs,500)
-              bytes=@allocated batch!(sink,fn,inputs,1000)
-              @assert String(sink[])==repeat("TA",n)
-              println(io,string(fn),'\t',n,'\t',bytes/1000)
-          end
-          open(dir*".tsv","w") do io
-              for (f,n) in ((power0,0),(power1,1),(power2,2),(power3,3),(power10,10),(power100,100),(power4096,4096),(repeat10,10))
-                  measure(io,f,(LongDNA{4}("TA"),),n)
-              end
-              measure(io,docpower,(),10)
-              measure(io,docrepeat,(),10)
-          end
+          verify(SimpleSeq, [RNA_A,RNA_C,RNA_G,RNA_U])
+          verify(LongSequence{ReducedAAAlphabet}, collect(BioSequences.symbols(ReducedAAAlphabet())))
           JL
           for dir in original candidate; do
-            julia --startup-file=no --project="$dir" literal.jl "$dir"
-            git -C "$dir" diff --exit-code HEAD -- src test
+            julia --startup-file=no --project="$dir" custom.jl "$dir"
           done
-          python3 - <<'PY'
-          from pathlib import Path
-          def rows(path):
-              return {(fn,n):float(b) for fn,n,b in (s.split('\t') for s in Path(path).read_text().splitlines())}
-          a=rows('original.tsv')
-          b=rows('candidate.tsv')
-          assert a.keys()==b.keys() and len(a)==10
-          for k in a:
-              print('ALLOC',*k,'bytes per call',a[k],b[k])
-          PY
