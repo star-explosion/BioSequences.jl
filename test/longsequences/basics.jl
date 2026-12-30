@@ -248,6 +248,9 @@ end
     @test_throws ArgumentError repeat(sample, negative_count)
     @test_throws ArgumentError sample ^ negative_count
     @test repeat(sample, 0) == dna""
+    @test repeat(dna"", 3) == dna""
+    @test String(repeat(dna"ACG", UInt8(11))) == "ACG" ^ 11
+    @test_throws OverflowError repeat(sample, typemax(Int))
 
     function test_repetition(A, chunk)
         start = rand(1:length(chunk))
