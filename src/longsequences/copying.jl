@@ -106,6 +106,23 @@ function _copyto!(dst::SeqOrView{A}, doff::Integer,
     return dst
 end
 
+function Base.repeat(chunk::LongSequence, n::Integer)
+    n >= 0 || throw(ArgumentError("repetition count must be non-negative"))
+    filled = length(chunk)
+    len = Base.checked_mul(filled, Int(n))
+    result = similar(chunk, len)
+    iszero(len) && return result
+
+    copyto!(result, chunk)
+    # Double the filled prefix without copying it into a temporary sequence.
+    while filled < len
+        count = min(filled, len - filled)
+        copyto!(result, filled + 1, view(result, 1:count), 1, count)
+        filled += count
+    end
+    return result
+end
+
 #########
 const SeqLike = Union{AbstractVector, AbstractString}
 const ASCIILike = Union{String, SubString{String}}
