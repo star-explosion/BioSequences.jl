@@ -1,0 +1,589 @@
+name: Check repetition for built-in alphabets and preserve custom join dispatch
+on:
+  push:
+    branches: ['verify/repeat-builtin-332f542']
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        julia: ['1.10.14', '1.13.6']
+    if: github.repository == 'star-explosion/BioSequences.jl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 363018ecd85d02c8ee405e22ac99a207c420d186
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check patch and extract the parent method
+        shell: bash
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 363018ecd85d02c8ee405e22ac99a207c420d186
+          test "$(git rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          grep -m1 'model name' /proc/cpuinfo
+          git show HEAD^:src/biosequence/biosequence.jl | sed -n '/^function Base.repeat(chunk::BioSequence/,/^end$/p' | sed 's/function Base.repeat(/function original(/' >"$GITHUB_WORKSPACE/parent.jl"
+          cat "$GITHUB_WORKSPACE/parent.jl"
+          grep -F 'return join(typeof(chunk),' "$GITHUB_WORKSPACE/parent.jl"
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: ${{ matrix.julia }}
+      - name: Install project
+        run: julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.status()'
+      - name: Prepare public STR reference fields and longer control sequences
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/gymreklab/TRTools/f8ef1e96d7d4cac187217543aca5562eba126623/trtools/testsupport/sample_vcfs/annotaTR_vcfs/gangstr_bestguess.vcf -o str.vcf
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/biopython/biopython/71bf1fe54ebf86d2d3f283e706024f1c09d6c558/Doc/examples/ls_orchid.fasta -o orchid.fa
+          test "$(stat -c %s str.vcf)" = 76296
+          test "$(stat -c %s orchid.fa)" = 76480
+          python - <<'PY'
+          from pathlib import Path
+          rows=[]
+          for line in Path("str.vcf").read_text().splitlines():
+              if not line or line.startswith("#"):continue
+              fields=line.split("\t",8)
+              info=dict(x.split("=",1) for x in fields[7].split(";") if "=" in x)
+              motif=info['RU'].upper()
+              n=int(info['REF'])
+              assert len(motif)==int(info['PERIOD'])
+              ref=fields[3].upper()
+              assert motif*n==ref and set(ref)<=set('ACGT')
+              rows.append((f'locus{len(rows)+1}',motif,n,ref))
+          assert len(rows)==147
+          def save(name,data):
+              print("DATA",name,len(data),'min/max copies',min(r[2] for r in data),max(r[2] for r in data),'bases',sum(len(r[3]) for r in data))
+              Path(name+".fa").write_text("".join(f">{label}\n{seq}\n" for label,seq,n,ref in data))
+              Path(name+".counts").write_text("".join(str(r[2])+"\n" for r in data))
+              Path(name+".expected").write_text("".join(f">{label}\n{ref}\n" for label,seq,n,ref in data))
+          save('str',rows)
+          orchids=[]
+          for block in Path("orchid.fa").read_text().split('>')[1:]:
+              name,*s=block.splitlines()
+              seq="".join(s).strip().upper()
+              orchids.append((name,seq,2,seq*2))
+          assert len(orchids)==94
+          save('long',orchids)
+          PY
+      - name: Compare repeat and exponentiation with parent and strings
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/ddarriba/modeltest/1066356b984100897b8bd38ac771c5c950984c01/example-data/dna/birds.fas" -o "$GITHUB_WORKSPACE/birds.fas"
+          julia --project=. --startup-file=no - <<'JL'
+          using BioSequences, Test, Statistics
+          @assert realpath(pathof(BioSequences)) == realpath("src/BioSequences.jl")
+          include(joinpath(ENV["GITHUB_WORKSPACE"], "parent.jl"))
+          println("ENV Julia ", VERSION, " threads ", Threads.nthreads())
+          function iterated(chunk::BioSequence, n::Integer)
+              n >= 0 || throw(ArgumentError("repetition count must be non-negative"))
+              # The output length is known without collecting the repeated chunks.
+              count = Int(n)
+              len = Base.checked_mul(length(chunk), count)
+              seq = typeof(chunk)(undef, len)
+              iszero(len) && return seq
+              return BioSequences._join!(seq, Iterators.repeated(chunk, count), len)
+          end
+          # Exercise the documented immutable sequence with a downstream join method.
+          struct Codon <: BioSequence{RNAAlphabet{2}}
+              x::UInt8
+          end
+          function Codon(iterable)
+              length(iterable) == 3 || error("Must have length 3")
+              x = zero(UInt)
+              for (i, nt) in enumerate(iterable)
+                  x |= BioSequences.encode(Alphabet(Codon), convert(RNA, nt)) << (6-2i)
+              end
+              Codon(x % UInt8)
+          end
+          Base.length(::Codon) = 3
+          BioSequences.encoded_data_eltype(::Type{Codon}) = UInt
+          BioSequences.extract_encoded_element(x::Codon, i::Int) = ((x.x >>> (6-2i)) & 3) % UInt
+          Base.copy(seq::Codon) = Codon(seq.x)
+          @assert BioSequences.has_interface(BioSequence, Codon, [RNA_C, RNA_U, RNA_A], false)
+          Base.join(::Type{Codon}, xs::Vector{Codon}) = Codon(collect(Iterators.flatten(xs)))
+          codon = Codon([RNA_C, RNA_U, RNA_A])
+          @assert original(codon,1) == repeat(codon,1) == codon
+          @test_throws MethodError iterated(codon,1)
+          println("DISPATCH immutable Codon + custom join: original and prefix pass, iterator version throws MethodError")
+          println("DISPATCH ", which(repeat,(LongDNA{4},Int))," ", which(repeat,(Codon,Int)))
+          function verify(T, chars)
+              total = 0
+              # Include lengths on either side of data-word boundaries, padding and a partial last copy.
+              for size in ((0:67)..., 95, 96, 97, 127, 128, 129)
+                  text = first(repeat(chars,cld(size,length(chars))),size)
+                  # Shrink first to leave nonzero bits beyond the logical end.
+                  seq = T(text * chars)
+                  resize!(seq,size)
+                  for n in (0,1,2,3,4,5,7,8,9,15,16,17,31,32,33,63,64,65,UInt8(11),UInt(9),Int32(6),big(5))
+                      ref = original(seq,n)
+                      got = repeat(seq,n)
+                      @assert typeof(got) === T && got !== seq
+                      @assert got == ref == iterated(seq,n) == seq^n
+                      @assert String(got) == repeat(text,Int(n))
+                      @assert String(seq) == text
+                      total += 1
+                  end
+              end
+              println("CHECK ",T," ",total," cases")
+          end
+          for (T,chars) in ((LongDNA{2},"ACGT"),(LongDNA{4},"ACGTRYN-"),(LongRNA{2},"ACGU"),(LongRNA{4},"ACGURYN-"),(LongAA,"MAPK-X"))
+              verify(T,chars)
+          end
+          sample=LongDNA{4}("AC")
+          onecopy=repeat(sample,1)
+          onecopy[1]=DNA_G
+          @assert String(sample)=="AC" && String(onecopy)=="GC"
+          @test_throws ArgumentError repeat(sample, -1)
+          @test_throws OverflowError repeat(sample,typemax(Int))
+          @assert isempty(repeat(LongDNA{4}(""), typemax(Int)))
+          println("CHECK negative, overflow, empty, independent result")
+          function batch(f::F, seq, n, sink, k) where F
+              start = time_ns()
+              for _ in 1:k
+                  sink[] = f(seq, n)
+              end
+              return (time_ns() - start) / k
+          end
+          function run_order(label, ref, work, reps)
+              funcs = (original,iterated,repeat)
+              sink = Ref(copy(ref))
+              for f in funcs
+                  work(f,sink,3)
+                  @assert sink[] == ref
+              end
+              allocations = [@allocated(work(f,sink,10))/10 for f in funcs]
+              times = [Float64[] for _ in funcs]
+              orders = ((1,2,3),(2,3,1),(3,1,2),(3,2,1),(1,3,2),(2,1,3))
+              for _ in 1:2, order in orders, j in order
+                  GC.gc(false)
+                  ns = work(funcs[j],sink,reps)
+                  @assert sink[] == ref
+                  push!(times[j],ns)
+              end
+              mid=median.(times)
+              println("RESULT ",label," reps ",reps," ns ",round.(mid,digits=1)," B ",allocations," speedup ",round.(mid[1:2]./mid[3],digits=3)," wins ", [sum(times[j] .> times[3]) for j in 1:2])
+              println("TIMES ",label," ",times)
+          end
+          function measure(name,seq,n,k)
+              ref = original(seq,n)
+              @assert String(ref)==repeat(String(seq),n)
+              work(f,sink,reps) = batch(f,seq,n,sink,reps)
+              run_order(string(name,"-",length(seq),"x",n), ref,work,k)
+          end
+          function panel_batch(f::F, sources, ns, sink, reps) where F
+              start = time_ns()
+              for _ in 1:reps
+                  for i in eachindex(sources)
+                      sink[][i] = f(sources[i],ns[i])
+                  end
+              end
+              return (time_ns()-start)/reps
+          end
+          function panel(tag, T, reps)
+              src=T.(readlines(tag*".fa")[2:2:end])
+              ns=parse.(Int,readlines(tag*".counts"))
+              expect=readlines(tag*".expected")[2:2:end]
+              for f in (original,iterated,repeat)
+                  values = [f(s,n) for (s,n) in zip(src,ns)]
+                  @assert String.(values) == expect
+              end
+              refs=T.(expect)
+              work(f,sink,k) = panel_batch(f,src,ns,sink,k)
+              run_order(string(tag,"-",T,"-",length(src)),refs,work,reps)
+          end
+          println("ORDER original iterated prefix")
+          panel("str",LongDNA{4},500)
+          panel("str",LongDNA{2},500)
+          panel("long",LongDNA{4},60)
+          for n in (1,2,3,5,10,31,64,1000,100000)
+              measure("short",LongDNA{4}("TA"),n,clamp(500000÷n,5,10000))
+          end
+          measure("empty",LongDNA{4}(""),10000,50)
+          measure("rna",LongRNA{2}("ACGUACG"),4096,100)
+          measure("protein",LongAA("MAPK-X"),4096,100)
+          lines=readlines(joinpath(ENV["GITHUB_WORKSPACE"],"birds.fas"))
+          @assert lines[1]==">Duck"
+          s = LongDNA{4}(join(Iterators.takewhile(l->!startswith(l,">"), @view lines[2:end])))
+          @assert length(s)==14043
+          for n in (2,8,64)
+              measure("birds",s,n, max(10,1024÷n))
+          end
+          JL
+      - name: Check specialized join calls and resized inputs
+        run: |
+          set -euo pipefail
+          cat > dispatch.jl <<'JL'
+          using Test, BioSequences
+          using BioSequences: EncodeError, symbols, alphabet
+          dir = abspath(ARGS[1])
+          @assert realpath(pathof(BioSequences)) == realpath(joinpath(dir,"src","BioSequences.jl"))
+          println("ENV ", VERSION, " ", ARGS[1], " ", pathof(BioSequences))
+          include(joinpath(dir,"test","biosequences","biosequence.jl"))
+          struct ReducedAAAlphabet <: Alphabet end
+          Base.eltype(::Type{ReducedAAAlphabet}) = AminoAcid
+          BioSequences.BitsPerSymbol(::ReducedAAAlphabet) = BioSequences.BitsPerSymbol{4}()
+          function BioSequences.symbols(::ReducedAAAlphabet)
+              (AA_L, AA_C, AA_A, AA_G, AA_S, AA_T, AA_P, AA_F,
+               AA_W, AA_E, AA_D, AA_N, AA_Q, AA_K, AA_H, AA_M)
+          end
+          const (ENC_LUT, DEC_LUT) = let
+              enc_lut = fill(0xff, length(alphabet(AminoAcid)))
+              dec_lut = fill(AA_A, length(symbols(ReducedAAAlphabet())))
+              for (i, aa) in enumerate(symbols(ReducedAAAlphabet()))
+                  enc_lut[reinterpret(UInt8, aa) + 0x01] = i - 1
+                  dec_lut[i] = aa
+              end
+              (Tuple(enc_lut), Tuple(dec_lut))
+          end
+          function BioSequences.encode(::ReducedAAAlphabet, aa::AminoAcid)
+              i = reinterpret(UInt8, aa) + 0x01
+              (i ≥ length(ENC_LUT) || @inbounds ENC_LUT[i] === 0xff) && throw(DomainError(aa))
+              (@inbounds ENC_LUT[i]) % UInt
+          end
+          function BioSequences.decode(::ReducedAAAlphabet, x::UInt)
+              x ≥ length(DEC_LUT) && throw(DomainError(x))
+              @inbounds DEC_LUT[x + UInt(1)]
+          end
+          BioSequences.has_interface(Alphabet, ReducedAAAlphabet())
+          @test BioSequences.has_interface(Alphabet, ReducedAAAlphabet())
+          const MySeq = LongSequence{ReducedAAAlphabet}
+          const hooked = Ref(0)
+          function Base.join(::Type{MySeq}, items::Vector{MySeq})
+              hooked[] += 1
+              values = AminoAcid[]
+              for x in items
+                  append!(values,collect(x))
+              end
+              MySeq(values)
+          end
+          function Base.join(::Type{SimpleSeq}, items::Vector{SimpleSeq})
+              hooked[] += 1
+              values = RNA[]
+              for x in items
+                  append!(values,collect(x))
+              end
+              SimpleSeq(values)
+          end
+
+          function dispatch(T,letters)
+              n = 0
+              calls = Dict(:repeat=>0,:power=>0,:literal=>0)
+              @testset "Specialized join $T" begin
+                  for len in (0,1,3,15,16,17,31,32,33,65)
+                      sample = [letters[mod1(i,length(letters))] for i in 1:len]
+                      s = T(sample)
+                      hooked[] = 0
+                      @test collect(join(T, T[s,s])) == repeat(sample,2)
+                      @test hooked[] == 1
+                      for k in (0,1,2,3,UInt8(7),Int32(11),big(17))
+                          for op in (:repeat,:power,:literal)
+                              if op === :literal && k != 3
+                                  continue
+                              end
+                              hooked[] = 0
+                              out = op === :literal ? s^3 : op === :power ? s^k : repeat(s,k)
+                              ncalls = hooked[]
+                              calls[op] += ncalls
+                              expected = repeat(sample,Int(k))
+                              @test typeof(out) === T
+                              @test collect(out) == expected
+                              @test collect(s) == sample
+                              n += 1
+                          end
+                      end
+                  end
+              end
+              @test (calls[:repeat], calls[:power], calls[:literal]) == (70,70,10)
+              println("DISPATCH ", ARGS[1], " ", T, " cases=", n, " repeat=", calls[:repeat], " power=", calls[:power], " literal=", calls[:literal])
+          end
+          dispatch(MySeq, collect(symbols(ReducedAAAlphabet())))
+          dispatch(SimpleSeq, [RNA_A,RNA_C,RNA_G,RNA_U])
+
+          function truncated(T,text)
+              rows = changes = 0
+              letters = collect(T(text))
+              @testset "Resize and repeat $T" begin
+                  for len in (0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129)
+                      original = [letters[mod1(i,length(letters))] for i in 1:len]
+                      for tail in (letters[1],letters[end]), k in (0,1,2,3,7,17,33), f in (repeat,^)
+                          s = T(vcat(original, fill(tail,65)))
+                          resize!(s,len)
+                          @test collect(s)==original
+                          expected = repeat(original,k)
+                          out = f(s,k)
+                          @test typeof(out)===T
+                          @test collect(out)==expected
+                          @test out==T(expected)
+                          @test collect(s)==original
+                          @test out !== s
+                          rows += 1
+                          if !isempty(expected)
+                              out[end] = letters[2]
+                              expected[end] = letters[2]
+                              @test collect(out)==expected
+                              @test collect(s)==original
+                              s[1] = letters[3]
+                              @test collect(out)==expected
+                              changes += 1
+                          end
+                      end
+                  end
+              end
+              println("RESIZED ", ARGS[1]," ",T," cases=",rows," both-directions=",changes)
+          end
+          for (T,txt) in ((LongDNA{2},"ACGT"),(LongDNA{4},"ACGTNRY-"),(LongRNA{2},"ACGU"),(LongRNA{4},"ACGUNRY-"),(LongAA,"MAPK-X"))
+              truncated(T,txt)
+          end
+          JL
+          julia --project=. --startup-file=no --check-bounds=yes dispatch.jl .
+          git diff --exit-code HEAD -- src test CHANGELOG.md
+      - name: Run upstream test suite
+        if: always()
+        run: julia --project=. --startup-file=no -e 'using Pkg; Pkg.test()'
+
+  custom:
+    if: github.repository == 'star-explosion/BioSequences.jl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        julia: ['1.10.14', '1.13.6']
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 363018ecd85d02c8ee405e22ac99a207c420d186
+          fetch-depth: 2
+          path: candidate
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: '${{ matrix.julia }}'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: star-explosion/FASTX.jl
+          ref: 31a3df14644d31257195ccfc1304e92f2c101e15
+          fetch-depth: 2
+          path: fastnew
+          persist-credentials: false
+      - name: Check source pairs and prepare isolated package environments
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = 363018ecd85d02c8ee405e22ac99a207c420d186
+          test "$(git -C candidate rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          test "$(git -C fastnew rev-parse HEAD)" = 31a3df14644d31257195ccfc1304e92f2c101e15
+          test "$(git -C fastnew rev-parse HEAD^)" = e784fe72bfd8d80febf30c83ac7b3c8fb964b086
+          for p in candidate fastnew; do
+            git -C "$p" log -2 --format=%H
+            git -C "$p" diff --check HEAD^ HEAD
+            git -C "$p" diff --stat HEAD^ HEAD
+          done
+          git -C candidate worktree add --detach ../original HEAD^
+          git -C fastnew worktree add --detach ../fastold HEAD^
+          cmp original/Project.toml candidate/Project.toml
+          cmp fastold/Project.toml fastnew/Project.toml
+          git -C fastnew diff HEAD^ HEAD -- ext/BioSequencesExt.jl
+          test -n "$(git -C fastnew diff --name-only HEAD^ HEAD -- ext/BioSequencesExt.jl)"
+          julia --version
+          grep -m1 "model name" /proc/cpuinfo
+          cat > prepare.jl <<'JL'
+          using Pkg
+          function prepare()
+              previous = nothing
+              for seq in ("original", "candidate"), fx in ("fastold","fastnew")
+                  Pkg.activate(seq*"-"*fx)
+                  Pkg.develop([Pkg.PackageSpec(path=abspath(p)) for p in (seq,fx)])
+                  Pkg.instantiate()
+                  deps=Dict(u=>(d.name,d.version) for (u,d) in Pkg.dependencies())
+                  if previous!==nothing
+                      @assert previous==deps
+                  end
+                  previous=deps
+                  Pkg.status()
+              end
+          end
+          prepare()
+          JL
+          julia --startup-file=no prepare.jl
+      - name: Prepare public STR reference fields and longer control sequences
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/gymreklab/TRTools/f8ef1e96d7d4cac187217543aca5562eba126623/trtools/testsupport/sample_vcfs/annotaTR_vcfs/gangstr_bestguess.vcf -o str.vcf
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/biopython/biopython/71bf1fe54ebf86d2d3f283e706024f1c09d6c558/Doc/examples/ls_orchid.fasta -o orchid.fa
+          test "$(stat -c %s str.vcf)" = 76296
+          test "$(stat -c %s orchid.fa)" = 76480
+          python - <<'PY'
+          from pathlib import Path
+          rows=[]
+          for line in Path("str.vcf").read_text().splitlines():
+              if not line or line.startswith("#"):continue
+              fields=line.split("\t",8)
+              info=dict(x.split("=",1) for x in fields[7].split(";") if "=" in x)
+              motif=info['RU'].upper()
+              n=int(info['REF'])
+              assert len(motif)==int(info['PERIOD'])
+              ref=fields[3].upper()
+              assert motif*n==ref and set(ref)<=set('ACGT')
+              rows.append((f'locus{len(rows)+1}',motif,n,ref))
+          assert len(rows)==147
+          def save(name,data):
+              print("DATA",name,len(data),'min/max copies',min(r[2] for r in data),max(r[2] for r in data),'bases',sum(len(r[3]) for r in data))
+              Path(name+".fa").write_text("".join(f">{label}\n{seq}\n" for label,seq,n,ref in data))
+              Path(name+".counts").write_text("".join(str(r[2])+"\n" for r in data))
+              Path(name+".expected").write_text("".join(f">{label}\n{ref}\n" for label,seq,n,ref in data))
+          save('str',rows)
+          orchids=[]
+          for block in Path("orchid.fa").read_text().split('>')[1:]:
+              name,*s=block.splitlines()
+              seq="".join(s).strip().upper()
+              orchids.append((name,seq,2,seq*2))
+          assert len(orchids)==94
+          save('long',orchids)
+          PY
+      - name: Compare allocation per complete FASTA pass and verify output bytes
+        run: |
+          set -euo pipefail
+          cat > check.jl <<'JL'
+          using FASTX, BioSequences, Statistics
+          @assert realpath(pathof(BioSequences))==realpath(joinpath(ARGS[1],"src","BioSequences.jl"))
+          @assert realpath(pathof(FASTX))==realpath(joinpath(ARGS[2],"src","FASTX.jl"))
+          @assert Base.get_extension(FASTX,:BioSequencesExt)!==nothing
+          println("ENV ",VERSION," ",ARGS," ",Threads.nthreads()," ",pathof(BioSequences)," ",pathof(FASTX))
+          function emit(src,dest,numbers,::Type{T},::Val{pow},::Val{text}) where {T,pow,text}
+              reader=FASTX.FASTA.Reader(open(src);copy=false)
+              writer=FASTX.FASTA.Writer(open(dest,"w");width=0)
+              total=0
+              for record in reader
+                  total+=1
+                  chunk=FASTX.sequence(T,record)
+                  n=numbers[total]
+                  result=pow ? chunk^n : repeat(chunk,n)
+                  write(writer,FASTX.FASTA.Record(FASTX.description(record),text ? String(result) : result))
+              end
+              close(reader)
+              close(writer)
+              return total
+          end
+          function testpass(name,T,op::Val{pow},mode::Val{text}) where {pow,text}
+              counts=parse.(Int,readlines(name*".counts"))
+              src=name*".fa"
+              dst=join(vcat(ARGS,[name,string(T),string(pow),string(text)]),"-")*".out"
+              expected=read(name*".expected")
+              workload()=emit(src,dst,counts,T,op,mode)
+              for _ in 1:3
+                  @assert workload()==length(counts)
+                  @assert read(dst)==expected
+              end
+              samples=Int[]
+              for _ in 1:12
+                  push!(samples,@allocated workload())
+                  @assert read(dst)==expected
+              end
+              reader=FASTX.FASTA.Reader(open(dst))
+              actual=[(String(FASTX.description(r)),FASTX.sequence(String,r)) for r in reader]
+              close(reader)
+              lines=readlines(name*".expected")
+              @assert actual==[(lines[i][2:end],lines[i+1]) for i in 1:2:length(lines)]
+              println("RESULT ",join(ARGS," ")," ",name," ",T," ",pow ? "power" : "repeat"," ",text ? "string" : "native"," ",Int(median(samples))," ",extrema(samples)," ",length(actual))
+          end
+          for (name,T) in (("str",LongDNA{2}),("str",LongDNA{4}),("long",LongDNA{4})),pow in (false,true),text in (false,true)
+              testpass(name,T,Val(pow),Val(text))
+          end
+          println("MATCH ",ARGS," 12 cases")
+          JL
+          for seq in original candidate; do
+            for fx in fastold fastnew; do
+              julia --startup-file=no --project="$seq-$fx" check.jl "$seq" "$fx"
+            done
+          done
+          for p in original candidate fastold fastnew; do git -C "$p" diff --exit-code HEAD -- src test; done
+          echo "SUMMARY all 48 combinations passed"
+
+      - name: Alternate original FASTX with both versions of BioSequences in warm processes
+        run: |
+          set -euo pipefail
+          cat > serve.jl <<'JL'
+          using FASTX, BioSequences, Statistics
+          @assert realpath(pathof(BioSequences))==realpath(joinpath(ARGS[1],"src","BioSequences.jl"))
+          @assert realpath(pathof(FASTX))==realpath(joinpath(ARGS[2],"src","FASTX.jl"))
+          @assert Base.get_extension(FASTX,:BioSequencesExt)!==nothing
+          println(stderr,"ENV ",VERSION," ",ARGS," ",Threads.nthreads()," ",pathof(BioSequences)," ",pathof(FASTX))
+          function emit(src,dest,numbers,::Type{T},::Val{pow},::Val{text}) where {T,pow,text}
+              reader=FASTX.FASTA.Reader(open(src);copy=false)
+              writer=FASTX.FASTA.Writer(open(dest,"w");width=0)
+              total=0
+              for record in reader
+                  total+=1
+                  chunk=FASTX.sequence(T,record)
+                  n=numbers[total]
+                  result=pow ? chunk^n : repeat(chunk,n)
+                  write(writer,FASTX.FASTA.Record(FASTX.description(record),text ? String(result) : result))
+              end
+              close(reader)
+              close(writer)
+              return total
+          end
+          function timed(name, args, power::Val, repetitions)
+              counts=parse.(Int,readlines(name*".counts"))
+              expected=read(name*".expected")
+              src=name*".fa"
+              dst=args[1]*"-"*name*"-timed.fa"
+              for _ in 1:4
+                  @assert emit(src,dst,counts,LongDNA{4},power,Val(false))==length(counts)
+                  @assert read(dst)==expected
+              end
+              println("READY ",name," ",length(counts)," ",length(expected))
+              flush(stdout)
+              for line in eachline(stdin)
+                  line=="next" && return
+                  @assert line=="go"
+                  GC.gc(false)
+                  start=time_ns()
+                  n=0
+                  for _ in 1:repetitions
+                      n+=emit(src,dst,counts,LongDNA{4},power,Val(false))
+                  end
+                  elapsed=(time_ns()-start)/repetitions
+                  @assert n==length(counts)*repetitions && read(dst)==expected
+                  println(elapsed)
+                  flush(stdout)
+              end
+          end
+          timed("str",ARGS,Val(false),100)
+          timed("str",ARGS,Val(true),100)
+          timed("long",ARGS,Val(false),30)
+          JL
+          python -u - <<'PY'
+          import subprocess as sp, statistics as st
+          procs=[sp.Popen(['julia','--startup-file=no','--project='+v+'-fastold','serve.jl',v,'fastold'],stdin=sp.PIPE,stdout=sp.PIPE,text=True)for v in ('original','candidate')]
+          for mode in ('str-repeat','str-power','long-repeat'):
+              ready=[p.stdout.readline().strip()for p in procs]
+              print('PANEL',mode,ready)
+              assert ready[0]==ready[1] and ready[0].startswith('READY ')
+              times=[[],[]]
+              for i in range(-2,16):
+                  for j in ((0,1) if i%2==0 else (1,0)):
+                      p=procs[j]
+                      print('go',file=p.stdin,flush=True)
+                      ns=float(p.stdout.readline())
+                      if i>=0: times[j].append(ns/1000)
+              for p in procs: print('next',file=p.stdin,flush=True)
+              a,b=times
+              print('RAW',mode,a,b)
+              print('TIMING',mode,'us/pass',st.median(a),st.median(b),'median paired percent saved',round(100*st.median(1-y/x for x,y in zip(a,b)),3),'wins',sum(x>y for x,y in zip(a,b)))
+          for p in procs:
+              p.stdin.close()
+              assert p.wait()==0
+          PY
+          for p in original candidate fastold fastnew; do git -C "$p" diff --exit-code HEAD -- src test; done
