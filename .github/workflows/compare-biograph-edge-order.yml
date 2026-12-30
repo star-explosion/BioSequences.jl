@@ -1,0 +1,145 @@
+name: Compare BioGraph edge order before and after the repeat change
+on:
+  push:
+    branches: ['verify/repeat-biograph-363018e']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/BioSequences.jl'
+    name: 'Edge order on Julia ${{ matrix.julia }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        julia: ['1.10.14', '1.13.5', '1.13.6']
+    env:
+      JULIA_NUM_THREADS: '1'
+      JULIA_NUM_PRECOMPILE_TASKS: '2'
+      JULIA_PKG_PRECOMPILE_AUTO: '0'
+      OPENBLAS_NUM_THREADS: '1'
+      GROUP: BioSequences
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 363018ecd85d02c8ee405e22ac99a207c420d186
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: nguyetdang/BioGraph.jl
+          ref: dd1b2e9a097b86ede2a9d2f4c1a81038f8b1b347
+          path: bgfixture
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: ${{ matrix.julia }}
+      - name: Check revisions and reconstruct link order with a plain Julia Dict
+        shell: bash
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          git -C bgfixture log -1 --format=%H
+          test "$(git rev-parse HEAD)" = 363018ecd85d02c8ee405e22ac99a207c420d186
+          test "$(git rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          test "$(git -C bgfixture rev-parse HEAD)" = dd1b2e9a097b86ede2a9d2f4c1a81038f8b1b347
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- Project.toml
+          test "$(sed -n '39p' bgfixture/test/test_gfa.jl | xargs)" = '@test e == e_test'
+          julia --startup-file=no - <<'JL'
+          d = Dict()
+          for line in eachline("bgfixture/test/data/gfa_sample_1.gfa")
+              startswith(line, "L\t") || continue
+              f = split(line, "\t")
+              d[f[2]*"\t"*f[3]*"::"*f[4]*"\t"*f[5]] = f[6]
+          end
+          @assert length(d) == 6
+          @assert !isdefined(Main, :BioSequences) && !isdefined(Main, :BioGraph)
+          println("DICT Julia ", VERSION, " link order without packages ", collect(keys(d)))
+          open("dict.tsv", "w") do io
+              for (k, overlap) in d
+                  println(io, k, '\t', overlap)
+              end
+          end
+          JL
+          python - <<'PY'
+          from pathlib import Path
+          import ast, re
+          text=Path('bgfixture/test/test_gfa.jl').read_text()
+          labels=[ast.literal_eval(s) for s in re.findall(r'EdgeLabel(\([^\n()]+\))',text)]
+          order=[]
+          for row in Path('dict.tsv').read_text().splitlines():
+              k,o=row.rsplit('\t',1)
+              order.append((*k.split("::"),o,''))
+          assert len(order)==len(labels)==6 and sorted(order)==sorted(labels)
+          print("CONTROL same six labels including overlap and info. Test order identical:",order==labels)
+          PY
+      - name: Resolve one manifest for both checkouts and verify the selected repeat method
+        if: matrix.julia == '1.13.6'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p parent/downstream candidate/downstream
+          git archive HEAD^ | tar -x -C parent
+          git archive HEAD | tar -x -C candidate
+          for side in parent candidate; do
+            git -C bgfixture archive HEAD | tar -x -C "$side/downstream"
+            cmp bgfixture/test/test_gfa.jl "$side/downstream/test/test_gfa.jl"
+          done
+          (cd parent/downstream && julia --startup-file=no --project=. -e 'using Pkg; Pkg.develop(path=".."); Pkg.update(); Pkg.status()')
+          cp parent/downstream/Manifest.toml candidate/downstream/Manifest.toml
+          for side in parent candidate; do
+            (cd "$side/downstream" && julia --startup-file=no --project=. - "$side" <<'JL'
+          using Pkg
+          Pkg.instantiate()
+          using BioSequences
+          @assert realpath(pathof(BioSequences)) == realpath("../src/BioSequences.jl")
+          m = which(repeat, (LongDNA{4},Int))
+          println("LOADED ",ARGS[1]," ",VERSION," ",pathof(BioSequences)," ",m)
+          @assert endswith(String(m.file), ARGS[1]=="parent" ? "biosequence.jl" : "copying.jl")
+          JL
+            )
+          done
+          cmp parent/downstream/Manifest.toml candidate/downstream/Manifest.toml
+      - name: Compare unmodified BioGraph Pkg.test exit codes, failed assertions and full edge labels
+        if: matrix.julia == '1.13.6'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import ast, re, subprocess
+          from pathlib import Path
+          checks=[]
+          for side in ('parent','candidate'):
+              cwd=Path(side,'downstream')
+              result=subprocess.run(['julia','--startup-file=no','--project=.','--color=no','-e','using Pkg; Pkg.test()'],cwd=cwd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+              log=re.sub(r'\x1b\[[0-9;]*m','',result.stdout)
+              print(log)
+              print("PKG_TEST",side,"exit",result.returncode)
+              assert 'Testing BioGraph' in log and 'BioSequences v3.5.3' in log
+              assert (cwd/'test/test_gfa.jl').read_bytes()==Path('bgfixture/test/test_gfa.jl').read_bytes()
+              if result.returncode==0:
+                  assert 'BioGraph tests passed' in log
+                  checks.append((0,))
+                  continue
+              assert result.returncode==1 and log.count('Test Failed at')==1
+              assert 'test/test_gfa.jl:39' in log and 'Expression: e == e_test' in log
+              assert '3 passed, 1 failed, 0 errored' in log
+              line=next(s for s in log.splitlines() if 'Evaluated:' in s and 'EdgeLabel' in s)
+              def labels(text):
+                  return [ast.literal_eval(v) for v in re.findall(r'EdgeLabel(\([^\n()]+\))',text)]
+              actual,expected=map(labels,line.split(' == '))
+              assert actual!=expected and len(actual)==len(expected)==6 and sorted(actual)==sorted(expected)
+              direct=[]
+              for row in Path('dict.tsv').read_text().splitlines():
+                  k,o=row.rsplit('\t',1)
+                  direct.append((*k.split("::"),o,''))
+              assert actual==direct
+              print("GFA",side,"FAILED at line 39. Observed order matches plain Dict. All six labels and multiplicities match.",actual)
+              checks.append((1,actual,expected))
+          assert checks[0]==checks[1]
+          print("COMPARISON", "Unmodified BioGraph Pkg.test failed on both revisions at the same edge order assertion." if checks[0][0] else "Both Pkg.test runs passed.")
+          PY
+          cmp parent/downstream/Manifest.toml candidate/downstream/Manifest.toml
+          git diff --exit-code HEAD -- src test Project.toml
