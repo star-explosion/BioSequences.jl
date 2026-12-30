@@ -1,0 +1,183 @@
+name: Check symbolic repeats from a public TRTools VCF
+on:
+  push:
+    branches: ['verify/repeat-vcf-363018e']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        julia: ['1.10.14', '1.13.6']
+    if: github.repository == 'star-explosion/BioSequences.jl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      JULIA_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 363018ecd85d02c8ee405e22ac99a207c420d186
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify candidate and extract the previous repeat method
+        shell: bash
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 363018ecd85d02c8ee405e22ac99a207c420d186
+          test "$(git rev-parse HEAD^)" = 332f5421c7988617e7b049b556607e408ded2b26
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD -- src
+          grep -m1 'model name' /proc/cpuinfo
+          git show HEAD^:src/biosequence/biosequence.jl | sed -n '/^function Base.repeat(chunk::BioSequence/,/^end$/p' | sed 's/function Base.repeat(/function original(/' >parent.jl
+          grep -F 'return join(typeof(chunk),' parent.jl
+          cat parent.jl
+      - uses: julia-actions/setup-julia@4c0cb0fce8556fdb04a90347310e5db8b1f98fb9
+        with:
+          version: ${{ matrix.julia }}
+      - name: Install the candidate and the registered VCF reader in one environment
+        run: |
+          julia --startup-file=no --project=bench - <<'JL'
+          using Pkg
+          Pkg.develop(path=pwd())
+          Pkg.add(PackageSpec(name="VariantCallFormat", version="0.5.9"))
+          Pkg.status(mode=Pkg.PKGMODE_MANIFEST)
+          info=only(i for i in values(Pkg.dependencies()) if i.name=="VariantCallFormat")
+          @assert string(info.tree_hash)=="030a4efaadb9577f709945cc0efc8710c4e653c7"
+          JL
+      - name: Extract an independent expected string for each reference and symbolic ALT
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/gymreklab/TRTools/f8ef1e96d7d4cac187217543aca5562eba126623/example-files/NA12878_chr21_eh.sorted.vcf.gz -o example.vcf.gz
+          test "$(stat -c %s example.vcf.gz)" = 130708
+          gzip -dk example.vcf.gz
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          expected = []
+          rows = 0
+          copies = []
+          for line in Path("example.vcf").read_text().splitlines():
+              if not line or line.startswith("#"):
+                  continue
+              rows += 1
+              fields = line.split("\t", 8)
+              info = dict(x.split("=", 1) for x in fields[7].split(";") if "=" in x)
+              motif = info["RU"].upper()
+              n = int(info["REF"])
+              assert n * len(motif) == int(info["RL"]) and len(motif) == 4
+              assert set(motif) <= set("ACGT")
+              expected.append(motif * n)
+              copies.append(n)
+              for alt in fields[4].split(","):
+                  if alt != ".":
+                      n = int(re.fullmatch(r"<STR([0-9]+)>", alt)[1])
+                      expected.append(motif * n)
+                      copies.append(n)
+          stats = rows, len(expected)-rows, sum(map(len, expected)), min(copies), max(copies)
+          print("DATA references, ALT, symbols, copy range", stats)
+          assert stats == (4030, 389, 69320, 1, 28)
+          Path("expected.txt").write_text("\n".join(expected) + "\n")
+          PY
+      - name: Compare pre-parsed expansion and full uncompressed VCF reading
+        run: |
+          julia --project=bench --startup-file=no - <<'JL'
+          using BioSequences, VariantCallFormat, Statistics
+          @assert realpath(pathof(BioSequences)) == realpath("src/BioSequences.jl")
+          @assert pkgversion(VariantCallFormat) == v"0.5.9"
+          println("ENV Julia ", VERSION, " threads ", Threads.nthreads(), " reader ", pkgversion(VariantCallFormat))
+          include(joinpath(pwd(), "parent.jl"))
+
+          # A simpler alternative, preallocate the result and copy one chunk at a time.
+          function iterated(chunk::BioSequence, n::Integer)
+              n >= 0 || throw(ArgumentError("repetition count must be non-negative"))
+              count = Int(n)
+              len = Base.checked_mul(length(chunk), count)
+              seq = typeof(chunk)(undef, len)
+              iszero(len) && return seq
+              return BioSequences._join!(seq, Iterators.repeated(chunk, count), len)
+          end
+
+          # Only the symbolic representation in this file is handled here. RL is
+          # divisible by length(RU) throughout, and every nonempty ALT is <STRn>.
+          function visit(emit::F, ::Type{T}) where {F,T}
+              reader = VCF.Reader(open("example.vcf", "r"))
+              for row in reader
+                  unit = T(uppercase(VCF.info(row, "RU")))
+                  n = div(parse(Int, VCF.info(row, "RL")), length(unit))
+                  emit(unit, n)
+                  if VCF.hasalt(row)
+                      for a in VCF.alt(row)
+                          a == "." && continue
+                          emit(unit, parse(Int, SubString(a, 5, lastindex(a)-1)))
+                      end
+                  end
+              end
+              close(reader)
+          end
+
+          function parse_and_expand(f::F, ::Type{T}) where {F,T}
+              out = T[]
+              visit(T) do unit, n
+                  push!(out, f(unit, n))
+              end
+              out
+          end
+
+          function in_memory(f::F, fields::Vector{Tuple{T,Int}}) where {F,T}
+              [f(unit,n) for (unit,n) in fields]
+          end
+
+          function timed(work::W, f::F, input, sink, reps) where {W,F}
+              start = time_ns()
+              for _ in 1:reps
+                  sink[] = work(f, input)
+              end
+              (time_ns()-start) / (reps * 1e6)
+          end
+
+          function measure(label, work::W, input, reps, expected, ::Type{T}) where {W,T}
+              refs = T.(expected)
+              sink = Ref(copy(refs))
+              funcs = (original, iterated, repeat)
+              for f in funcs
+                  @assert String.(work(f,input)) == expected
+                  timed(work, f, input, sink, 3)
+                  @assert sink[] == refs
+              end
+              println("EQUAL ", label, " ", length(expected), " strings x 3")
+              alloc = [median([@allocated(timed(work, f, input, sink, 4))/4 for _ in 1:8]) for f in funcs]
+              times = [Float64[] for _ in funcs]
+              orders = ((1,2,3),(2,3,1),(3,1,2),(3,2,1),(1,3,2),(2,1,3))
+              for _ in 1:4, order in orders, j in order
+                  GC.gc(false)
+                  duration = timed(work, funcs[j], input, sink, reps)
+                  @assert sink[] == refs
+                  push!(times[j], duration)
+              end
+              mid = median.(times)
+              paired = [round(100 * median(1 .- times[3] ./ times[j]), digits=2) for j in 1:2]
+              println("RESULT ", label, " rounds 24 reps ", reps, " ms ", round.(mid,digits=5), " B ", alloc, " paired_pct_saved ", paired, " wins ", [sum(times[j] .> times[3]) for j in 1:2])
+              for j in 1:3
+                  println("TIMES ", label, " ", j, " ", round.(times[j],digits=6))
+              end
+          end
+
+          function main(T)
+              expected = readlines("expected.txt")
+              fields = Tuple{T,Int}[]
+              visit(T) do unit,n
+                  push!(fields, (unit,n))
+              end
+              @assert length(fields) == length(expected) == 4419
+              println("ORDER parent preallocate prefix")
+              measure("memory-$T", in_memory, fields, 60, expected, T)
+              measure("vcf-$T", parse_and_expand, T, 8, expected, T)
+          end
+          main(LongDNA{4})
+          main(LongDNA{2})
+          JL
